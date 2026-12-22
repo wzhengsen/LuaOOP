@@ -40,13 +40,14 @@ local ClassesReadable = Internal.ClassesReadable;
 local ClassesWritable = Internal.ClassesWritable;
 local ClassesStatic = Internal.ClassesStatic;
 local ClassesMetas = Internal.ClassesMetas;
-
-local Update2ChildrenClassMeta = BaseFunctions.Update2ChildrenClassMeta;
-local Update2ChildrenWithKey = BaseFunctions.Update2ChildrenWithKey;
+local ClassesAll = Internal.ClassesAll;
+local ClassesInherited = Internal.ClassesInherited;
 
 local BitsMap = Internal.BitsMap;
 local Permission = Internal.Permission;
 
+local ctor = Config.ctor;
+local dtor = Config.dtor;
 local new = Config.new;
 local delete = Config.delete;
 local nNew = "n" .. new;
@@ -79,6 +80,44 @@ local p_vf = Permission.virtual + Permission.final;
 local p_3p = Permission.public + Permission.private + Permission.protected;
 
 local Router = {};
+
+-- An explicit declaration replaces the inherited entry only in this class.
+local function DefineMember(cls,key,value,gs,isStatic)
+    local members = ClassesMembers[cls];
+    local methods = Debug and ClassesAll[cls] or cls;
+    ClassesInherited[cls][key] = nil;
+    rawset(methods,key,nil);
+    members[key] = nil;
+
+    if gs ~= 0 then
+        -- Getters and setters can be overridden independently.
+        if isStatic then
+            ClassesStatic[cls][key] = nil;
+        end
+        (gs == p_get and ClassesReadable or ClassesWritable)[cls][key] = {value,isStatic};
+        return;
+    end
+    -- A static field and an instance property may have the same name.
+    local getter = ClassesReadable[cls][key];
+    local setter = ClassesWritable[cls][key];
+    if getter and (not isStatic or getter[2]) then
+        ClassesReadable[cls][key] = nil;
+    end
+    if setter and (not isStatic or setter[2]) then
+        ClassesWritable[cls][key] = nil;
+    end
+    if isStatic then
+        ClassesStatic[cls][key] = {value};
+        return;
+    end
+    ClassesStatic[cls][key] = nil;
+    local vt = type(value);
+    if vt == "function" then
+        rawset(methods,key,value);
+    elseif vt ~= "table" or (not AllEnumerations[value] and not AllClasses[value]) then
+        members[key] = value;
+    end
+end
 
 local Pass = nil;
 local Done = nil;
@@ -145,18 +184,12 @@ if Debug then
         return retSign;
     end
 
-    local ctor = Config.ctor;
-    local dtor = Config.dtor;
-
     local FunctionWrapper = BaseFunctions.FunctionWrapper;
-    local Update2Children = BaseFunctions.Update2Children;
-    local ClassesAll = Internal.ClassesAll;
     local CheckPermission = BaseFunctions.CheckPermission;
     local FinalClassesMembers = Internal.FinalClassesMembers;
     local ClassesPermissions = Internal.ClassesPermissions;
     local VirtualClassesMembers = Internal.VirtualClassesMembers;
     local VirtualClassesPermissons = Internal.VirtualClassesPermissons;
-    local AllMetaFunctions = Internal.ClassesAllMetaFunctions;
     local ClassesBanNew = Internal.ClassesBanNew;
     local ClassesBanDelete = Internal.ClassesBanDelete;
 
@@ -166,31 +199,14 @@ if Debug then
     local p_mutable = Permission.mutable;
     local p_internalConstMethod = Internal.__InternalConstMethod;
 
-    ---Wrapping metamethod.
-    ---Because the invocation of metamethods does not depend on external lookups,
-    ---it is not possible to determine the access permissons of metamethods directly.
-    ---Therefore, only one more permission determination can be added to the invocation.
-    ---@param wCls table
-    ---@param f function
-    ---@param const boolean
-    ---@param key string
-    ---@param byObj boolean
-    ---@return function
-    local function MetaFunctionWrapper(wCls, f, const, key, byObj)
-        local metas = AllMetaFunctions[wCls];
-        local newMF = metas[f];
-        if nil == newMF then
-            local newF = FunctionWrapper(wCls,f,nil,const);
-            newMF = function(...)
-                CheckPermission(wCls, key, 4, false, byObj);
-                return newF(...);
-            end;
-            metas[newMF] = newMF;
-            metas[f] = newMF;
-        end
-        return newMF;
+    -- Metamethod calls bypass __index. Capture the original permission so a
+    -- later redefinition in the base cannot change access in existing subclasses.
+    local function MetaFunctionWrapper(entry,key,f,byObj)
+        return function(...)
+            CheckPermission(entry[1],key,4,false,byObj,entry);
+            return f(...);
+        end;
     end
-
 
     -- It is only under debug that the values need to be routed to the corresponding fields of the types.
     -- To save performance, all qualifiers will be ignored under non-debug.
@@ -358,12 +374,10 @@ if Debug then
             -- Always update the permission of the virtual function.
             local vp = (decor | p_virtual) - p_virtual;
             vcp[disKey] = vp;
-            Update2ChildrenWithKey(cls,VirtualClassesPermissons,disKey,vp,true);
             if nil == vPermisson or nil ~= vcm[disKey] then
                 -- But only update the member of virtual function if it is not nil,
                 -- nil means that the virtual function is defined.
                 vcm[disKey] = true;
-                Update2ChildrenWithKey(cls,VirtualClassesMembers,disKey,true);
             end
             return;
         end
@@ -377,90 +391,40 @@ if Debug then
                 error((i18n"A different access qualifier is used when you override pure virtual functions. - %s"):format(key));
             end
             vcm[disKey] = nil;
-            Update2ChildrenWithKey(cls,VirtualClassesMembers,disKey,nil,true);
         end
 
         local oVal = value;
         local pms = ClassesPermissions[cls];
         if isFunction then
-            if meta and (decor & p_public) == 0 then
-                -- Meta methods are wrapped with MetaFunctionWrapper functions only when they are not public.
-                value = MetaFunctionWrapper(cls, value, isConst, disKey, decor & p_static ~= 0);
-            else
-                value = FunctionWrapper(cls,value,nil,isConst);
-            end
+            value = FunctionWrapper(cls,value,nil,isConst);
             if isConst then
-                -- Indicates that it is an internal const method.
                 decor = decor | p_internalConstMethod;
             end
         end
+        local permission = {cls,decor};
 
         if decor & p_final ~= 0 then
             FinalClassesMembers[cls][disKey] = true;
-            Update2ChildrenWithKey(cls,FinalClassesMembers,disKey,true);
         end
 
         if meta then
-            if isStatic then
-                local mt = getmetatable(cls);
-                mt[meta] = value;
-                Update2ChildrenClassMeta(cls,meta,value);
-                pms[disKey] = decor;
-            else
-                local metas = ClassesMetas[cls];
-                metas[meta] = value;
-                Update2ChildrenWithKey(cls,ClassesMetas,meta,value);
+            if decor & p_public == 0 then
+                value = MetaFunctionWrapper(permission,disKey,value,not isStatic);
             end
+            local metas = isStatic and getmetatable(cls) or ClassesMetas[cls];
+            metas[meta] = value;
         else
-            if gs ~= 0 or isStatic then
-                local cms = ClassesMembers[cls];
-                local cm = cms[key];
-                if cm ~= nil then
-                    cms[key] = nil;
-                    Update2ChildrenWithKey(cls,ClassesMembers,key,nil,true);
-                end
-                if gs ~= 0 then
-                    -- The property is set to a special table
-                    -- with index 1 representing the function assigned to the property
-                    -- and index 2 representing whether the property is a static property.
-                    (isGet and ClassesReadable or ClassesWritable)[cls][key] = {value,isStatic};
-                else
-                    local cs = ClassesStatic[cls];
-                    local st = cs[key];
-                    if not st then
-                        st = {value};
-                        cs[key] = st;
-                    else
-                        st[1] = value;
-                    end
-                end
-            else
-                local cs = ClassesStatic[cls];
-                cs[key] = nil;
-                ClassesReadable[cls][key] = nil;
-                ClassesWritable[cls][key] = nil;
-                if isFunction then
-                    ClassesAll[cls][key] = value;
-                elseif "table" ~= vt or (not AllEnumerations[value] and not AllClasses[value]) then
-                    -- For non-functional, non-static members,non-class objects,non-enumeration objects,
-                    -- add to the member table and generate it for each instance.
-                    ClassesMembers[cls][key] = value;
-                    Update2ChildrenWithKey(cls,ClassesMembers,key,value);
-                end
-
-                if key == ctor then
-                    -- Reassign permissions to "new", which are the same as ctor with the static qualifier.
-                    pms[nNew] = decor | p_static;
-                    local ban = (decor & p_private) ~= 0 or oVal == c_delete;
-                    Update2Children(cls,ClassesBanNew,ban);
-                elseif key == dtor then
-                    pms[nDelete] = decor;
-                    local ban = (decor & p_private) ~= 0 or oVal == c_delete;
-                    Update2Children(cls,ClassesBanDelete,ban);
-                end
+            DefineMember(cls,key,value,gs,isStatic);
+            if key == ctor then
+                -- The constructor also controls access to the static new method.
+                pms[nNew] = {cls,decor | p_static};
+                ClassesBanNew[cls] = oVal == c_delete;
+            elseif key == dtor then
+                pms[nDelete] = {cls,decor};
+                ClassesBanDelete[cls] = oVal == c_delete;
             end
         end
-        pms[disKey] = decor;
+        pms[disKey] = permission;
     end;
 else
 
@@ -502,55 +466,14 @@ else
             -- Skip pure virtual functions.
             return;
         end
-        local isStatic = decor & p_static ~= 0;
+        -- Ignore the static qualifier on constructors and destructors.
+        local isStatic = decor & p_static ~= 0 and key ~= ctor and key ~= dtor;
         local meta = MetaMapName[key];
         if meta then
-            if isStatic then
-                -- Meta methods are special and can only accept static qualifiers.
-                local mt = getmetatable(cls);
-                mt[meta] = value;
-                Update2ChildrenClassMeta(cls,meta,value);
-            else
-                local metas = ClassesMetas[cls];
-                metas[meta] = value;
-                Update2ChildrenWithKey(cls,ClassesMetas,meta,value);
-            end
-            return;
-        end
-
-        local vt = type(value);
-        local gs = decor & p_gs;
-
-        if gs ~= 0 or isStatic then
-            local cms = ClassesMembers[cls];
-            local cm = cms[key];
-            if cm ~= nil then
-                cms[key] = nil;
-                Update2ChildrenWithKey(cls,ClassesMembers,key,nil,true);
-            end
-            if gs ~= 0 then
-                (gs == p_get and ClassesReadable or ClassesWritable)[cls][key] = {value,isStatic};
-            else
-                local cs = ClassesStatic[cls];
-                local st = cs[key];
-                if not st then
-                    st = {value};
-                    cs[key] = st;
-                else
-                    st[1] = value;
-                end
-            end
+            local metas = isStatic and getmetatable(cls) or ClassesMetas[cls];
+            metas[meta] = value;
         else
-            local isFunction = "function" == vt;
-            ClassesStatic[cls][key] = nil;
-            ClassesReadable[cls][key] = nil;
-            ClassesWritable[cls][key] = nil;
-            if isFunction then
-                rawset(cls,key,value);
-            elseif "table" ~= vt or (not AllEnumerations[value] and not AllClasses[value]) then
-                ClassesMembers[cls][key] = value;
-                Update2ChildrenWithKey(cls,ClassesMembers,key,value);
-            end
+            DefineMember(cls,key,value,decor & p_gs,isStatic);
         end
     end;
 end
@@ -568,5 +491,6 @@ return {
     Router = Router,
     BitsMap = BitsMap,
     Permission = Permission,
-    Begin = Begin
+    Begin = Begin,
+    DefineMember = DefineMember
 };

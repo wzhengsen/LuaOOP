@@ -32,8 +32,12 @@ function Listener.handlers:NoEvent()
     return true;
 end
 
+local DerivedListener = class(Listener);
+assert(type(DerivedListener.handlers.Email) == "function");
+assert(DerivedListener.handlers.Unknown == nil);
+
 local a = Listener.new("a","a");
-local b = Listener.new("b","123");
+local b = DerivedListener.new("b","123");
 local c = Listener.new("c",false);
 event.Email("a","a");
 event.Email("b","123");

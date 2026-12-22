@@ -127,6 +127,9 @@ local LanguageMap = {
     ["Unavailable base class type."] = {
         zh = "不可用的基类类型。"
     },
+    ["Base class not found. - %s"] = {
+        zh = "找不到基类。 - %s"
+    },
     ["You cannot inherit a final class."] = {
         zh = "你不能继承一个final类。"
     },

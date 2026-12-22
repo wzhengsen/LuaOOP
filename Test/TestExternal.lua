@@ -67,4 +67,15 @@ file:close();
 file = FileIO.new(__test__,"w");
 FileIO.close(file);
 
+-- FILE* has already been adapted. Its original __index table is still
+-- available for named inheritance.
+local NamedFile = class("NamedFile","FILE*");
+assert(NamedFile.is(getmetatable(io.stdout)));
+function NamedFile.__new(...)
+    return io.open(...);
+end
+file = NamedFile.new(__test__,"w");
+assert(NamedFile.write(file,"test") == file);
+NamedFile.close(file);
+
 os.remove(__test__);

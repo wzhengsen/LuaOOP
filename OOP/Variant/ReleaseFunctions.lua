@@ -23,12 +23,11 @@ local getmetatable = getmetatable;
 local setmetatable = setmetatable;
 local rawset = rawset;
 local rawget = rawget;
+local rawequal = rawequal;
 local pairs = pairs;
 local ipairs = ipairs;
 local type = type;
 local select = select;
-local remove = table.remove;
-local insert = table.insert;
 local d_setmetatable = debug.setmetatable;
 local next = next;
 
@@ -39,16 +38,14 @@ local class = require("OOP.BaseClass");
 local BaseFunctions = require("OOP.BaseFunctions");
 
 local Copy = BaseFunctions.Copy;
-local Update2Children = BaseFunctions.Update2Children;
-local Update2ChildrenWithKey = BaseFunctions.Update2ChildrenWithKey;
-local ClassBasesIsRecursive = BaseFunctions.ClassBasesIsRecursive;
-
+local IsBase = BaseFunctions.IsBase;
 
 local E_Handlers = require("OOP.Event").handlers;
 local R = require("OOP.Router");
 local Router = R.Router;
 local BitsMap = R.BitsMap;
 local Begin = R.Begin;
+local DefineMember = R.DefineMember;
 
 local delete = Config.delete;
 local dtor = Config.dtor;
@@ -74,15 +71,16 @@ local MetaMapName = Config.MetaMapName;
 local null = class.null;
 
 local Functions = Internal;
-local ClassesChildrenByName = Functions.ClassesChildrenByName;
 local NamedClasses = Functions.NamedClasses;
 local AllClasses = Functions.AllClasses;
-local AllEnumerations = Functions.AllEnumerations;
 local ClassesReadable = Functions.ClassesReadable;
 local ClassesWritable = Functions.ClassesWritable;
 local ClassesHandlers = Functions.ClassesHandlers;
 local ClassesBases = Functions.ClassesBases;
-local ClassesChildren = Functions.ClassesChildren;
+local ClassesAll = Functions.ClassesAll;
+local ClassesPermissions = Functions.ClassesPermissions;
+local ClassesInherited = Functions.ClassesInherited;
+local ClassesDestructors = Functions.ClassesDestructors;
 local ClassesMembers = Functions.ClassesMembers;
 local ClassesMetas = Functions.ClassesMetas;
 local ClassesNew = Functions.ClassesNew;
@@ -126,92 +124,159 @@ local function DestroySingleton(self,val)
     end
 end
 
----register meta-table of properties for class.
----
----@param cls table
----@param bases table
----@param rw table Readable or writable.
----@return table,table
----
-local function CreateClassPropertiesTable(cls,bases,rw)
-    if rw then
-        return setmetatable({},{
-            __index = function (_,key)
-                for _,base in ipairs(bases) do
-                    local ret = rw[base];
-                    if nil ~= ret then
-                        ret = ret[key];
-                        if nil ~= ret then
-                            return ret;
-                        end
-                    end
-                end
-            end
-        });
+local registry = debug.getregistry();
+
+local function ResolveBase(name)
+    local mt = rawget(registry,name);
+    if type(mt) == "table" then
+        if not rawget(mt,__internal__) then
+            return mt;
+        end
+        -- An internal instance metatable represents its owning class. The
+        -- methods and permissions live on the class, not on the metatable.
+        local owner = rawget(mt,__cls__);
+        if AllClasses[owner] then
+            return owner;
+        end
     end
-    return CreateClassPropertiesTable(cls,bases,ClassesReadable),CreateClassPropertiesTable(cls,bases,ClassesWritable);
+    return NamedClasses[name];
 end
 
-
-local registry = debug.getregistry();
----
----Check the class and return the meta-table for the class object.
----
----
----@param args table
+---Create the class and return the instance metatable to initialize or adapt.
+---@param name? string
 ---@return table @cls
 ---@return table @metas
----@return string? @name
----
-local function CheckClass(args)
-    local metas = nil;
-    local name = nil;
-    local cls = {};
-    if type(args[1]) == "string" then
-        name = remove(args,1);
-        if NamedClasses[name] then
-            error((i18n"You cannot use this name \"%s\", which is already used by other class.").format(name));
-        else
-            -- Save the names and classes mapped to each other.
-            NamedClasses[name] = cls;
-            NamedClasses[cls] = name;
+local function CheckClass(name)
+    if name and NamedClasses[name] then
+        error((i18n'You cannot use this name "%s", which is already used by other class.'):format(name));
+    end
 
-            metas = registry[name];
-            if nil == metas or rawget(metas,__internal__) then
-                -- If a meta table by that name does not exist in the registry, it is created.
-                -- Otherwise, the class is not an internal class.
-                metas = {[__internal__] = true};
-                registry[name] = metas;
-                ClassesMetas[cls] = metas;
-            else
-                ClassesMetas[cls] = {[__internal__] = true};
+    local cls = {};
+    local metas = {[__internal__] = true,[__cls__] = cls};
+    ClassesMetas[cls] = metas;
+    if name then
+        NamedClasses[name] = cls;
+        NamedClasses[cls] = name;
+        local registered = rawget(registry,name);
+        if type(registered) == "table" and not rawget(registered,__internal__) then
+            return cls,registered;
+        end
+        -- Preserve unrelated non-table registry entries.
+        if registered == nil or type(registered) == "table" then
+            rawset(registry,name,metas);
+        end
+    end
+    return cls,metas;
+end
+
+-- Retrofitting a userdata replaces its __index with a function. Keep the
+-- original method table available to classes inheriting the metatable later.
+local ExternalIndexes = setmetatable({},Internal.WeakTable);
+local function SaveExternalIndex(metas)
+    local index = rawget(metas,"__index");
+    if type(index) == "table" then
+        ExternalIndexes[metas] = index;
+    end
+    return index;
+end
+
+-- The first base providing a key wins, including when the value is false.
+local function Inherit(dest,source)
+    if source then
+        for key,value in pairs(source) do
+            if dest[key] == nil then
+                dest[key] = value;
             end
         end
-    else
-        metas = {[__internal__] = true};
-        ClassesMetas[cls] = metas;
     end
-    return cls,metas,name;
+end
+
+-- Resolve a name as a single member or as a pair of independent accessors.
+-- A later base may supply the missing half of a property.
+local function InheritMembers(cls,base,members)
+    local methods = ClassesInherited[cls];
+    local static = ClassesStatic[cls];
+    local readable = ClassesReadable[cls];
+    local writable = ClassesWritable[cls];
+    local permissions = ClassesPermissions and ClassesPermissions[cls];
+    local basePermissions = ClassesPermissions and ClassesPermissions[base];
+
+    local function Available(dest,key,value)
+        if methods[key] ~= nil or members[key] ~= nil or dest[key] ~= nil then
+            return false;
+        end
+        if dest == readable or dest == writable then
+            return static[key] == nil or not value[2];
+        end
+        local getter,setter = readable[key],writable[key];
+        if dest == static then
+            return not ((getter and getter[2]) or (setter and setter[2]));
+        end
+        return static[key] == nil and getter == nil and setter == nil;
+    end
+
+    local function Merge(dest,source)
+        local accessor = dest == readable or dest == writable;
+        -- External tables may define __pairs. Only inherit their raw keys.
+        for key,value in next,source do
+            if Available(dest,key,value) then
+                dest[key] = value;
+                if permissions and not accessor and (type(key) == "string" or type(key) == "number") then
+                    -- A previous base may have declared a nil field. Use the
+                    -- permission of the base that actually supplied the value.
+                    local k = "n" .. key;
+                    permissions[k] = basePermissions and basePermissions[k] or {cls,Functions.Permission.public};
+                end
+            end
+        end
+    end
+
+    Merge(methods,base);
+    if AllClasses[base] then
+        if ClassesAll then
+            Merge(methods,ClassesAll[base]);
+        end
+        Merge(methods,ClassesInherited[base]);
+        Merge(members,ClassesMembers[base]);
+        -- Static values share their storage until a subclass redeclares the key.
+        Merge(static,ClassesStatic[base]);
+        Merge(readable,ClassesReadable[base]);
+        Merge(writable,ClassesWritable[base]);
+        return rawget(ClassesAll and ClassesAll[base] or base,dtor);
+    end
+
+    local index = rawget(base,"__index");
+    if type(index) ~= "table" then
+        index = ExternalIndexes[base];
+    end
+    local del = rawget(base,dtor);
+    if index and not rawequal(index,base) then
+        Merge(methods,index);
+        del = del or rawget(index,dtor);
+    end
+    return del;
 end
 
 local function PushBase(cls,bases,base,handlers,members,metas)
-    -- Inherite handlers/members/metas from base.
+    local del = InheritMembers(cls,base,members);
 
-    -- To save runtime performance,
-    -- some values that may be looked up at runtime are recorded in the table at inheritance time.
-    local found = ClassesHandlers[base];
-    if found then
-        for handler,func in pairs(found) do
-            handlers[handler] = func;
-        end
+    -- Snapshot the destructor order and deduplicate common ancestors in diamonds.
+    local destructors = ClassesDestructors[cls];
+    if del and not bases[base] then
+        local pms = ClassesPermissions and ClassesPermissions[base];
+        destructors[#destructors + 1] = {base,del,pms and pms["n" .. dtor]};
     end
-    found = ClassesMembers[base];
-    if found then
-        for key,save in pairs(found) do
-            members[key] = save;
+    bases[base] = true;
+    if AllClasses[base] then
+        for _,entry in ipairs(ClassesDestructors[base]) do
+            if not bases[entry[1]] then
+                destructors[#destructors + 1] = entry;
+            end
         end
+        Inherit(bases,ClassesBases[base]);
+        Inherit(handlers,ClassesHandlers[base]);
     end
-    found = ClassesMetas[base];
+    local found = ClassesMetas[base];
     if found then
         for key,_ in pairs(Meta) do
             local meta = found[key];
@@ -232,28 +297,13 @@ local function PushBase(cls,bases,base,handlers,members,metas)
         end
     end
 
-    local _new = ClassesNew[base];
-    if _new then
-        ClassesNew[cls] = _new;
-    end
-    local _delete = ClassesDelete[base];
-    if _delete then
-        ClassesDelete[cls] = _delete;
-    end
-    -- Record the current class into the subclasses table of the base class,
-    -- and if there are any member (except for functions, but containing metamethods and events) changes in the base class afterwards,
-    -- they will be mapped to all subclasses.
-
-    local children = ClassesChildren[base];
-    if children then
-        children[#children + 1] = cls;
-    end
-    bases[#bases + 1] = base;
+    ClassesNew[cls] = ClassesNew[cls] or ClassesNew[base];
+    ClassesDelete[cls] = ClassesDelete[cls] or ClassesDelete[base];
 end
 
 ---If there is no parameter,it means the return value is the current type.
 ---@return table
-local function ClassIs(cls,bases,...)
+local function ClassIs(cls,...)
     local len = select("#",...);
     if 0 == len then
         return cls;
@@ -261,15 +311,15 @@ local function ClassIs(cls,bases,...)
     local baseCls = (...);
     if baseCls == nil then
         return false;
-    elseif baseCls == cls then
+    elseif rawequal(baseCls,cls) then
         return true;
     end
-    return ClassBasesIsRecursive(baseCls,bases);
+    return IsBase(cls,baseCls);
 end
 
-local function CreateClassIs(cls,bases)
+local function CreateClassIs(cls)
     return function (...)
-        return ClassIs(cls,bases,...);
+        return ClassIs(cls,...);
     end;
 end
 
@@ -296,44 +346,6 @@ local function CreateClassObject(cls,...)
         end
     end
     return obj,all;
-end
-
----Cascade to get the value of the corresponding key of a class and its base class
----(ignoring metamethods).
----
----@param cls table
----@param key any
----@param called table
----@param byObject? boolean
----@return any
----
-local function CascadeGet(cls,key,called,byObject)
-    if called[cls] then
-        return nil;
-    end
-    called[cls] = true;
-    local ret = rawget(cls,key);
-    if nil ~= ret then
-        return ret;
-    end
-    if not byObject then
-        local static = ClassesStatic[cls];
-        if static then
-            ret = static[key];
-            if nil ~= ret then
-                return ret[1];
-            end
-        end
-    end
-    local bases = ClassesBases[cls];
-    if bases then
-        for _,base in ipairs(bases) do
-            ret = CascadeGet(base,key,called,byObject);
-            if nil ~= ret then
-                return ret;
-            end
-        end
-    end
 end
 
 local function RegisterHandlersAndMembers(obj,all,handlers,members)
@@ -400,14 +412,7 @@ local function MakeInternalObjectMeta(cls,metas)
             return ret;
         end
 
-        -- Check base class.
-        for _, base in ipairs(ClassesBases[cls]) do
-            ret = CascadeGet(base, key, {}, true);
-            if nil ~= ret then
-                return ret;
-            end
-        end
-        return nil;
+        return ClassesInherited[cls][key];
     end;
     metas.__newindex = function (sender,key,value)
         local property = ClassesWritable[cls][key];
@@ -521,7 +526,7 @@ local function RetrofitExternalObjectMeta(cls,metas,forceRetrofit)
         RetrofiteMetaMethod(cls,metas,name,forceRetrofit);
     end
 
-    local index = rawget(metas,"__index");
+    local index = SaveExternalIndex(metas);
     local indexFunc = "function" == type(index);
     local newIndex = rawget(metas,"__newindex");
     local newIndexFunc =  "function" == type(newIndex);
@@ -558,12 +563,9 @@ local function RetrofitExternalObjectMeta(cls,metas,forceRetrofit)
             if property and not property[2] then
                 return property[1](sender);
             end
-            -- Check cls bases.
-            for _, base in ipairs(ClassesBases[oCls]) do
-                ret = CascadeGet(base,key,{},true);
-                if nil ~= ret then
-                    return ret;
-                end
+            ret = ClassesInherited[oCls][key];
+            if nil ~= ret then
+                return ret;
             end
         end
         -- Finally, check the original method or table.
@@ -612,48 +614,25 @@ local function RetrofitExternalObjectMeta(cls,metas,forceRetrofit)
     end);
 end
 
---[[
-    Cascade calls to dtor.
-    @param self     The object that will be destructured.
-    @param cls      The class to be looked up.
-    @param called   Records which base classes have been called,See below:
-                 X
-                 |
-                 A
-                / \
-               B   C
-                \ /
-                 D
-    When you destruct the D object,
-    to avoid repeated calls to the destructors of X and A that have been inherited multiple times,
-    record the classes that have been called in "called".
-]]
-local function CascadeDelete(self,cls,called)
-    if called[cls] then
-        return;
-    end
+local function CascadeDelete(self,cls)
     local del = rawget(cls,dtor);
     if del then
         del(self);
     end
-    called[cls] = true;
-    local bases = ClassesBases[cls];
-    if bases then
-        for _,base in ipairs(bases) do
-            CascadeDelete(self,base,called);
-        end
+    for _,entry in ipairs(ClassesDestructors[cls]) do
+        entry[2](self);
     end
 end
 
 local function CallDel(self)
-    CascadeDelete(self,self[is](),{});
+    CascadeDelete(self,self[is]());
     DeathMark[self] = true;
     ObjectsAll[self] = nil;
 end
 
 local CreateClassDelete = ClearMembersInRelease and function(cls)
     return function (self)
-        CascadeDelete(self,cls,{});
+        CascadeDelete(self,cls);
         local d = ClassesDelete[cls];
         if d then
             d(self);
@@ -669,12 +648,12 @@ local CreateClassDelete = ClearMembersInRelease and function(cls)
             end
         end
         DeathMark[self] = true;
-            ObjectsAll[self] = nil;
+        ObjectsAll[self] = nil;
     end
 end or
 function (cls)
     return function (self)
-        CascadeDelete(self,cls,{});
+        CascadeDelete(self,cls);
         local d = ClassesDelete[cls];
         if d then
             d(self);
@@ -682,7 +661,7 @@ function (cls)
             ("userdata" == type(self) and d_setmetatable or setmetatable)(self,nil);
         end
         DeathMark[self] = true;
-            ObjectsAll[self] = nil;
+        ObjectsAll[self] = nil;
     end
 end
 
@@ -693,31 +672,23 @@ end
 ---@return table @bases
 ---@return table @handlers
 ---@return table @members
----@return table @r
----@return table @w
----
 local function CreateClassTables(cls)
     local bases = {};
-    local handlers = setmetatable({},{
-        __newindex = function (h,k,v)
-            rawset(h,k,v);
-            Update2ChildrenWithKey(cls,ClassesHandlers,k,v);
-        end
-    });
+    local handlers = {};
     local members = {};
 
     AllClasses[cls] = true;
     ClassesBases[cls] = bases;
-    ClassesChildren[cls] = {};
+    ClassesInherited[cls] = {};
+    ClassesDestructors[cls] = {};
     ClassesHandlers[cls] = handlers;
     ClassesStatic[cls] = {};
 
-    local r,w = CreateClassPropertiesTable(cls,bases);
-    ClassesReadable[cls] = r;
-    ClassesWritable[cls] = w;
+    ClassesReadable[cls] = {};
+    ClassesWritable[cls] = {};
     ClassesMembers[cls] = members;
 
-    return cls,bases,handlers,members,r,w;
+    return cls,bases,handlers,members;
 end
 
 local function AttachClassFunctions(cls,_is,_new,_delete)
@@ -725,34 +696,6 @@ local function AttachClassFunctions(cls,_is,_new,_delete)
     cls[is] = _is;
     static[new] = {_new};
     cls[delete] = _delete;
-end
-
-local function ClassInherite(cls,args,bases,handlers,members,metas,name,pb)
-    local children = ClassesChildrenByName[name];
-    if children then
-        -- If some class inherits by name before that class is defined,
-        -- update the bases table and children table here.
-        ClassesChildren[cls] = children;
-        ClassesChildrenByName[name] = nil;
-        for _,child in ipairs(children) do
-            insert(ClassesBases[child],cls);
-        end
-    end
-    for _, base in ipairs(args) do
-        if "string" == type(base) then
-            local baseName = base;
-            base = NamedClasses[base];
-            if nil == base then
-                -- If there is no class named 'base',record it in ClassesChildrenByName.
-                -- When the class which named 'base' is created,push 'base' into cls bases table.
-                ClassesChildrenByName[baseName] = ClassesChildrenByName[baseName] or {};
-                insert(ClassesChildrenByName[baseName],cls);
-            end
-        end
-        if nil ~= base then
-            (pb or PushBase)(cls,bases,base,handlers,members,metas);
-        end
-    end
 end
 
 ---In non-debug mode, no access qualifiers are considered.
@@ -783,12 +726,7 @@ local function ClassGet(cls,key)
     if nil ~= ret then
         return ret;
     end
-    for _, base in ipairs(ClassesBases[cls]) do
-        ret = CascadeGet(base,key,{});
-        if nil ~= ret then
-            return ret;
-        end
-    end
+    return ClassesInherited[cls][key];
 end
 
 local function ClassSet(cls,key,value)
@@ -803,11 +741,9 @@ local function ClassSet(cls,key,value)
         return;
     elseif key == __new then
         ClassesNew[cls] = value;
-        Update2Children(cls,ClassesNew,value);
         return;
     elseif key == __delete then
         ClassesDelete[cls] = value;
-        Update2Children(cls,ClassesDelete,value);
         return;
     elseif key == friends or nil == key then
         return;
@@ -822,25 +758,13 @@ local function ClassSet(cls,key,value)
         local meta = MetaMapName[key];
         if meta then
             ClassesMetas[cls][meta] = value;
-            Update2ChildrenWithKey(cls,ClassesMetas,meta,value);
             return;
         end
-        local cs = ClassesStatic[cls];
-        local isStatic = cs[key] ~= nil;
-        if not isStatic then
-            local exist = rawget(cls,key);
-            local vt = type(value);
-            local isFunction = "function" == vt;
-            local isTable = "table" == vt;
-            if not exist and not isFunction and (not isTable or (not AllEnumerations[value] and not AllClasses[value])) then
-                ClassesMembers[cls][key] = value;
-                Update2ChildrenWithKey(cls,ClassesMembers,key,value);
-            end
-            if isFunction then
-                rawset(cls,key,value);
-            end
+        local slot = ClassesStatic[cls][key];
+        if slot and type(value) ~= "function" then
+            slot[1] = value;
         else
-            cs[key][1] = value;
+            DefineMember(cls,key,value,0,slot ~= nil);
         end
     end
 end
@@ -849,6 +773,8 @@ Functions.class = class;
 Functions.GetSingleton = GetSingleton;
 Functions.DestroySingleton = DestroySingleton;
 Functions.CheckClass = CheckClass;
+Functions.ResolveBase = ResolveBase;
+Functions.SaveExternalIndex = SaveExternalIndex;
 Functions.PushBase = PushBase;
 Functions.CreateClassIs = CreateClassIs;
 Functions.CreateClassDelete = CreateClassDelete;
@@ -860,7 +786,7 @@ Functions.RetrofitExternalObjectMeta = RetrofitExternalObjectMeta;
 Functions.RetrofiteMetaMethod = RetrofiteMetaMethod;
 Functions.CreateClassTables = CreateClassTables;
 Functions.AttachClassFunctions = AttachClassFunctions;
-Functions.ClassInherite = ClassInherite;
+Functions.Inherit = Inherit;
 Functions.ClassGet = ClassGet;
 Functions.ClassSet = ClassSet;
 Functions.CascadeDelete = CascadeDelete;

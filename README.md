@@ -17,7 +17,6 @@ LuaOOP是借鉴了C/C++/C#的类/结构体/枚举设计，并使用Lua实现的�
     * [单继承](#单继承)
     * [多继承](#多继承)
     * [名称继承](#名称继承)
-    * [延迟继承](#延迟继承)
 * [访问权](#访问权)
     * [公有](#公有)
     * [保护](#保护)
@@ -137,6 +136,12 @@ p1:PrintXY();
 
 ## 继承
 
+调用 `class` 时，可以用表或[名称](#名称继承)指定一个或多个已定义的基类。如果第一个参数是字符串，它始终表示新类的名字。例如，`class(Point)` 和 `class("Point3D",Point)` 都继承自 `Point`，后者还将派生类命名为 `Point3D`。
+
+创建派生类时，LuaOOP 将继承的方法、成员默认值和属性的 getter、setter 写入派生类。运行时直接在派生类中查找，无需逐级查找基类。之后在基类中新增或替换这些定义，不会自动更新已有的派生类。
+
+基类和派生类共享已继承的静态数据成员。直接给 `Derived.Count` 赋值会修改共享值。用 `Derived.static.Count = 0` 重新声明后，派生类就有了独立的 `Count`。
+
 ### 单继承
 ```lua
 require("OOP.Class");
@@ -191,6 +196,9 @@ p3d:delete();
 ```
 
 ### 多继承
+
+多个基类提供同名成员时，按传入顺序优先采用第一个提供该成员的基类。属性的 getter 和 setter 分别确定。多继承时，需要在派生类的构造函数中显式调用所需的基类构造函数。
+
 ```lua
 require("OOP.Class");
 local Point = class();
@@ -206,6 +214,11 @@ end
 
 function Point:dtor()
     print(self,"Point已析构。")
+end
+
+function Point:PrintXY()
+    print("x = " .. self.x);
+    print("y = " .. self.y);
 end
 
 local Point3D = class(Point);
@@ -282,46 +295,20 @@ vertex:delete();
 
 ### 名称继承
 
-有时，我们希望为一个类起一个名字，以便可以通过类名而不是类变量来继承它。
+对于每个用字符串指定的基类，LuaOOP 先在 Lua 注册表中查找同名元表，未找到时再查找 LuaOOP 内部的命名类映射表。两处都找不到时，`class` 会立即报错。
+
+例如，`class("File","FILE*")` 使用 Lua 注册表中的 `FILE*` 元表。继承外部元表时，LuaOOP 会复制元表自身的字段。若 `__index` 是表，也会复制其中的字段。函数形式的 `__index` 无法枚举，仍由外部对象在访问时调用。
+
 ```lua
 require("OOP.Class");
--- 第一个参数为字符串，将被作为类的名字。
 local Point = class("Point");
 Point.x = 0;
-Point.y = 0;
--- ...
--- 当你希望以类名继承一个类时，必须为当前类提供一个类名。
+
+-- 第一个名字指定派生类，第二个名字指定已定义的基类。
 local Point3D = class("Point3D","Point");
-Point.z = 0;
--- ...
-```
-
-### 延迟继承
-
-对一个拥有名字的类来说，可以使用延迟继承。\
-但延迟继承并不是一个非常有用和常用的功能，但在某些特定情况下，它会发挥独特的作用。
-```lua
-require("OOP.Class");
-
-local Color = class();
--- ...
-
--- 此时，还没有名为"Point3D"的类，但仍然可以继承它。
-local Vertex = class("Vertex","Point3D",Color);
--- ...
--- 在此阶段构造的Vertex对象只有Color和Vertex自身的特征。
--- ...
-
--- 此时，也没有名为"Point"的类，但也可以继承它。
-local Point3D = class("Point3D","Point");
--- ...
--- 在此阶段构造的Point3D对象只有自身的特征。
--- 在此阶段构造的Vertex对象只有Color/Point3D和Vertex自身的特征，没有Point的特征。
--- ...
-
-local Point = class("Point");
--- ...
--- 此时Vertex和Point3D都具有所有基类特征。
+Point3D.z = 1;
+local p = Point3D.new();
+assert(p.x == 0 and p.z == 1);
 ```
 
 ## 访问权
@@ -1407,8 +1394,7 @@ print(Test.new():DoSomething());-- something
 | 元方法 |        是        |   是   |
 | 修饰符 |        是        |   否   |
 | 实例化 |    T.new(...)    | T(...) |
-|名字继承|        是        |   否   |
-|延迟继承|        是        |   否   |
+|名称继承|        是        |   否   |
 |事件监听|        是        |   否   |
 |纯虚函数|        是        |   否   |
 |内存分配| 表/用户数据/空值 |   表   |

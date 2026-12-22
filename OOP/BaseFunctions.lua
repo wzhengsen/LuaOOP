@@ -24,6 +24,7 @@ local i18n = require("OOP.i18n");
 local Internal = require("OOP.Variant.Internal");
 local ClassesChildren = Internal.ClassesChildren;
 local ClassesBases = Internal.ClassesBases;
+local AllClasses = Internal.AllClasses;
 local ClassesFriends = Internal.ClassesFriends;
 local AllFunctions = Internal.ClassesAllFunctions;
 local ClassesFunctionDefined = Internal.ClassesFunctionDefined;
@@ -32,48 +33,10 @@ local Permission = Internal.Permission;
 local Debug = Config.Debug;
 local IsInherite = Config.ExternalClass.IsInherite;
 
-local ipairs = ipairs;
 local pairs = pairs;
 local type = type;
-local getmetatable = getmetatable;
 local rawequal = rawequal;
 local getinfo = debug.getinfo;
-
----Maps some value changes to subclasses.
----@param cls table
----@param keyTable table
----@param value any
-local function Update2Children(cls,keyTable,value)
-    local children = ClassesChildren[cls];
-    for _,child in ipairs(children) do
-        if nil == keyTable[child] then
-            keyTable[child] = value;
-        end
-        Update2Children(child,keyTable,value);
-    end
-end
-
-local function Update2ChildrenWithKey(cls,keyTable,key,value,force)
-    local children = ClassesChildren[cls];
-    for _,child in ipairs(children) do
-        local t = keyTable[child];
-        if t and force or nil == t[key] then
-            t[key] = value;
-        end
-        Update2ChildrenWithKey(child,keyTable,key,value);
-    end
-end
-
-local function Update2ChildrenClassMeta(cls,key,value)
-    local children = ClassesChildren[cls];
-    for _,child in ipairs(children) do
-        local cmt = getmetatable(child);
-        if cmt and nil == cmt[key]  then
-            cmt[key] = value;
-        end
-        Update2ChildrenClassMeta(child,key,value);
-    end
-end
 
 local function _Copy(any,existTab)
     if type(any) ~= "table" then
@@ -101,15 +64,15 @@ local Copy = function (any)
     return _Copy(any,{});
 end
 
-local function ClassBasesIsRecursive(baseCls, bases)
-    for _, base in ipairs(bases) do
-        if rawequal(base, baseCls) then
-            return true;
-        else
-            local bBases = ClassesBases[base];
-            if bBases and ClassBasesIsRecursive(baseCls, bBases) then
-                return true;
-            elseif IsInherite and IsInherite(base, baseCls) then
+local function IsBase(cls,baseCls)
+    local bases = ClassesBases[cls];
+    if bases[baseCls] then
+        return true;
+    end
+    -- Only the external binding knows the ancestry of foreign classes.
+    if IsInherite and not AllClasses[baseCls] then
+        for base in pairs(bases) do
+            if not AllClasses[base] and IsInherite(base,baseCls) then
                 return true;
             end
         end
@@ -131,18 +94,6 @@ local function DefinedInClass(info, cls)
     return false;
 end
 
-local function DefinedInClasses(info, cls)
-    if DefinedInClass(info, cls) then
-        return true;
-    end
-    for _, child in ipairs(ClassesChildren[cls]) do
-        if DefinedInClasses(info, child) then
-            return true;
-        end
-    end
-    return false;
-end
-
 local CheckPermission = nil;
 local FunctionWrapper = nil;
 local BreakFunctionWrapper = nil;
@@ -154,6 +105,7 @@ if Debug then
     local AccessStackLen = AccessStack and #AccessStack or nil;
     local ConstStackLen = ConstStack and #ConstStack or nil;
     local ConstBehavior = Config.ConstBehavior;
+    local p_static = Permission.static;
     local p_const = Permission.const;
     local p_mutable = Permission.mutable;
     local p_public = Permission.public;
@@ -207,7 +159,7 @@ if Debug then
                 local _ <close> = RAII;
                 if ConstStackLen > 1 and ConstStack[ConstStackLen - 1] and not const then
                     local lastCls = AccessStack[ConstStackLen - 1];
-                    if lastCls ~= 0 and cls ~= 0 and lastCls[is](cls) then
+                    if lastCls ~= 0 and cls ~= 0 and (rawequal(lastCls,cls) or IsBase(lastCls,cls)) then
                         error(i18n "Cannot call a non-const method on a const method.");
                     end
                 end
@@ -224,47 +176,24 @@ if Debug then
         -- 0 means that any access permissions can be broken.
         return FunctionWrapper(0, f, BreakFunctions);
     end
-    ---Cascade to get permission values up to the top of the base class.
-    ---
-    ---@param self table
-    ---@param key any
-    ---@return table,integer
-    ---
-    local function CascadeGetPermission(self,key)
-        local pms = ClassesPermissions[self];
-        local pm = pms and pms[key] or nil;
-        local cls = self;
-        if nil == pm then
-            local bases = ClassesBases[self];
-            if bases then
-                for _,base in ipairs(bases) do
-                    cls,pm = CascadeGetPermission(base,key);
-                    if nil ~= pm then
-                        return cls,pm;
-                    end
-                end
-            end
-        end
-        return cls,pm;
-    end
 
-    ---When a member is accessed directly as a class,
-    ---the members will be checked cascading.
-    ---
     ---@param self table
     ---@param key any
     ---@param callLvl integer
     ---@param set? boolean
     ---@param byObj? boolean
+    ---@param entry? table Captured permission of a metamethod.
     ---@return boolean
     ---
-    CheckPermission = function(self, key, callLvl, set, byObj)
+    CheckPermission = function(self, key, callLvl, set, byObj, entry)
         local stackCls = AccessStack[#AccessStack];
         if stackCls == 0 then
             -- 0 means that any access rights can be broken.
             return true;
         end
-        local cls,pm = CascadeGetPermission(self,key);
+        entry = entry or ClassesPermissions[self][key];
+        local cls = entry and entry[1] or self;
+        local pm = entry and entry[2];
 
         local constMethod = pm and (pm & p_internalConstMethod) ~= 0 or false;
         if set and not constMethod then
@@ -272,9 +201,9 @@ if Debug then
             -- Therefore, const methods are allowed to be reassigned.
             if pm and
             (pm & p_const) ~= 0 or
-            (ConstStack[#ConstStack] and (rawequal(stackCls,self) or ClassBasesIsRecursive(stackCls,ClassesBases[self]))) then
+            (ConstStack[#ConstStack] and (rawequal(stackCls,self) or IsBase(self,stackCls))) then
                 -- Check const.
-                if pm & p_mutable == 0 then
+                if not pm or pm & p_mutable == 0 then
                     if ConstBehavior ~= 2 then
                         if ConstBehavior == 0 then
                             warn(i18n "You cannot change the const value. - %s":format(key:sub(2)));
@@ -285,15 +214,9 @@ if Debug then
                     end
                 end
             end
-            -- Consider the following case.
-            -- local A = class();
-            -- function A.protected:ctor()end
-            -- function A.protected:dtor()end
-            -- local B = class(A);
-            -- function B:ctor()end-- Allowed.
-            -- function B.protected:dtor()end-- Allowed.
-            -- function B:dtor()end -- Raise error at here.
-            if not byObj and not rawequal(cls,self) then
+            -- A subclass may override an inherited declaration. Ordinary writes to
+            -- shared static data and static setters still need permission.
+            if not byObj and not rawequal(cls,self) and pm & p_static == 0 then
                 return true;
             end
         end
@@ -319,8 +242,7 @@ if Debug then
         -- local Protected = class(Base);
         -- Protected.protected.data = 0;
         -- local p = Protected.new(1);-- Here Base.ctor(self,1) will be called. Without the following code, an error will be raised in the Base.ctor function to access the protected field.
-        local bases = ClassesBases[cls];
-        if bases and stackCls and ClassBasesIsRecursive(stackCls,bases) then
+        if stackCls and IsBase(cls,stackCls) then
             return true;
         end
 
@@ -335,11 +257,8 @@ if Debug then
             if pm & p_private ~= 0 then
                 status = 1;
             elseif pm & p_protected ~= 0 then
-                if stackCls then
-                    bases = ClassesBases[stackCls];
-                    if bases and ClassBasesIsRecursive(cls, bases) then
-                        return true;
-                    end
+                if stackCls and IsBase(stackCls,cls) then
+                    return true;
                 end
                 status = 2;
             end
@@ -364,8 +283,8 @@ if Debug then
                             end
                         end
                     else
-                        for _, child in ipairs(ClassesChildren[cls]) do
-                            if DefinedInClasses(info, child) then
+                        for child in pairs(ClassesChildren[cls]) do
+                            if DefinedInClass(info, child) then
                                 return true;
                             end
                         end
@@ -386,10 +305,7 @@ end
 return {
     FunctionWrapper = FunctionWrapper,
     BreakFunctionWrapper = BreakFunctionWrapper,
-    Update2Children = Update2Children,
-    Update2ChildrenWithKey = Update2ChildrenWithKey,
-    Update2ChildrenClassMeta = Update2ChildrenClassMeta,
     CheckPermission = CheckPermission,
-    ClassBasesIsRecursive = ClassBasesIsRecursive,
+    IsBase = IsBase,
     Copy = Copy
 };

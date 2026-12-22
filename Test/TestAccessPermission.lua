@@ -178,6 +178,33 @@ assert(nil == fs.Count);
 assert("table" == type(FromStatic.value));
 assert(2 == FromStatic.Count);
 
+local StaticBase = class();
+StaticBase.private.static.value = 1;
+function StaticBase.static.get:Value()
+    return self.value;
+end
+function StaticBase.private.static.set:Value(value)
+    self.value = value;
+end
+
+local StaticChild = class(StaticBase);
+ok = pcall(function ()
+    StaticChild.value = 2;
+end);
+assert(ok == not Debug);
+assert(StaticBase.Value == (Debug and 1 or 2));
+
+ok = pcall(function ()
+    StaticChild.Value = 3;
+end);
+assert(ok == not Debug);
+assert(StaticBase.Value == (Debug and 1 or 3));
+
+-- An explicit declaration creates a separate static member.
+StaticChild.static.value = 4;
+assert(StaticChild.value == 4 and StaticChild.Value == 4);
+assert(StaticBase.Value == (Debug and 1 or 3));
+
 -- const
 local ConstTest = class();
 ConstTest.const.data = "123";

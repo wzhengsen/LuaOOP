@@ -17,7 +17,6 @@ LuaOOP is an object-oriented pattern that borrows some of the class design from 
     * [Single Inheritance](#single-inheritance)
     * [Multiple Inheritance](#multiple-inheritance)
     * [Name Inheritance](#name-inheritance)
-    * [Delayed Inheritance](#delayed-inheritance)
 * [Access Permissons](#access-permissons)
     * [public](#public)
     * [protected](#protected)
@@ -137,6 +136,12 @@ p1:PrintXY();
 
 ## Inheritance
 
+Pass each existing base class to `class` as a table or by [name](#name-inheritance). A string in the first argument always names the new class. For example, `class(Point)` and `class("Point3D",Point)` both inherit from `Point`. The latter also names the subclass `Point3D`.
+
+When creating a subclass, LuaOOP stores inherited methods, default member values, and property getters and setters in the subclass. At runtime, LuaOOP looks them up directly in the subclass without traversing its base classes. Adding or replacing these definitions in a base class does not update existing subclasses.
+
+The base class and subclass share inherited static data members. Assigning to `Derived.Count` changes the shared value. Redeclaring it with `Derived.static.Count = 0` gives the subclass its own `Count`.
+
 ### Single Inheritance
 ```lua
 require("OOP.Class");
@@ -191,6 +196,9 @@ p3d:delete();
 ```
 
 ### Multiple Inheritance
+
+When several bases define the same member, the first one in the argument list takes precedence. LuaOOP resolves getters and setters independently. With multiple inheritance, call the required base constructors explicitly from the subclass constructor.
+
 ```lua
 require("OOP.Class");
 local Point = class();
@@ -206,6 +214,11 @@ end
 
 function Point:dtor()
     print(self,"Point is destructured.")
+end
+
+function Point:PrintXY()
+    print("x = " .. self.x);
+    print("y = " .. self.y);
 end
 
 local Point3D = class(Point);
@@ -282,46 +295,20 @@ vertex:delete();
 
 ### Name Inheritance
 
-Sometimes we want to give a name to a class so that we can inherit it by class name instead of class variables.
+For each base class specified by name, LuaOOP first looks for a metatable with that name in the Lua registry. If it finds none, it checks LuaOOP's internal table of named classes. If neither lookup succeeds, `class` raises an error immediately.
+
+For example, `class("File","FILE*")` uses the `FILE*` metatable in the Lua registry. LuaOOP copies the fields of an external metatable and, when `__index` is a table, the fields of that table as well. A function used as `__index` cannot be enumerated, so the external object continues to invoke it at runtime.
+
 ```lua
 require("OOP.Class");
--- The first parameter is a string that will be used as the name of the class.
 local Point = class("Point");
 Point.x = 0;
-Point.y = 0;
--- ...
--- When you wish to inherit a class by class name, you must provide a class name for the current class.
+
+-- The first string names the subclass and the second names the existing base class.
 local Point3D = class("Point3D","Point");
-Point.z = 0;
--- ...
-```
-
-### Delayed Inheritance
-
-For a class with a name, delayed inheritance can be used. \
-However, delayed inheritance is not a very useful and commonly used feature, but it can play a unique role in some specific cases.
-```lua
-require("OOP.Class");
-
-local Color = class();
--- ...
-
--- At this point, there is no class named "Point3D", but it can still be inherited.
-local Vertex = class("Vertex","Point3D",Color);
--- ...
--- The Vertex object constructed at this stage has only the features of Color and Vertex itself.
--- ...
-
--- At this point, there is no class named "Point" either, but it can be inherited.
-local Point3D = class("Point3D","Point");
--- ...
--- The Point3D object constructed at this stage has only its own features.
--- The Vertex object constructed at this stage has only the features of Color/Point3D and Vertex itself, no features of Point.
--- ...
-
-local Point = class("Point");
--- ...
--- At this point both Vertex and Point3D have all base class features.
+Point3D.z = 1;
+local p = Point3D.new();
+assert(p.x == 0 and p.z == 1);
 ```
 
 ## Access Permissons
@@ -1406,7 +1393,6 @@ print(Test.new():DoSomething());-- something
 |      Qualifiers      |       Yes        |  No  |
 |    Instantiation     |    T.new(...)    |T(...)|
 |   Name Inheritance   |       Yes        |  No  |
-| Delayed Inheritance  |       Yes        |  No  |
 |   Event Listening    |       Yes        |  No  |
 |Pure Virtual Functions|       Yes        |  No  |
 |  Memory Allocation   |table/userdata/nil|table |

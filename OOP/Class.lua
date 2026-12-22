@@ -47,12 +47,13 @@ local object = Config["class.object"];
 local Internal = require("OOP.Variant.Internal");
 
 local Functions = Debug and require("OOP.Variant.DebugFunctions") or require("OOP.Variant.ReleaseFunctions");
-local ClassesBases = Functions.ClassesBases;
 local CreateClassObject = Functions.CreateClassObject;
 local class = Functions.class;
 local CreateClassTables = Functions.CreateClassTables;
 local CheckClass = Functions.CheckClass;
-local ClassInherite = Functions.ClassInherite;
+local ResolveBase = Functions.ResolveBase;
+local PushBase = Functions.PushBase;
+local FinalClasses = Functions.FinalClasses;
 local CreateClassIs = Functions.CreateClassIs;
 local CreateClassDelete = Functions.CreateClassDelete;
 local RetrofitExternalObjectMeta = Functions.RetrofitExternalObjectMeta;
@@ -70,11 +71,9 @@ local __internal__ = Config.__internal__;
 
 
 local ClassCreateLayer = 0;
-local function ObjectInit(obj,cls,all,...)
-    -- When there is no constructor of its own, if there are less than 2 base classes,
-    -- the constructor is automatically found.
-    local init = all[ctor] or (#ClassesBases[cls] == 1 and cls[ctor] or nil);
-    -- Do not get ctor from ClassesAll and make it search automatically.
+local function ObjectInit(obj,cls,all,singleBase,...)
+    -- Only single inheritance supplies an implicit constructor.
+    local init = rawget(all,ctor) or (singleBase and cls[ctor]);
     if init then
         -- Avoid recursively polluting the classCreateLayer variable when create a new object in the ctor.
         -- Cache it, after the call, set it to classCreateLayer+tempCreateLayer
@@ -91,7 +90,7 @@ local function ObjectInit(obj,cls,all,...)
     end
 end
 
-local function CreateClassNew(cls,clsAll,handlers,members)
+local function CreateClassNew(cls,clsAll,handlers,members,singleBase)
     return function(...)
         if Debug then
             if ClassesBanNew[cls] then
@@ -127,7 +126,7 @@ local function CreateClassNew(cls,clsAll,handlers,members)
                 ObjectsCls[obj] = cls;
                 RetrofitExternalObjectMeta(cls,metas,false);
             end
-            ObjectInit(obj,cls,clsAll,...);
+            ObjectInit(obj,cls,clsAll,singleBase,...);
         else
             ClassCreateLayer = ClassCreateLayer - 1;
         end
@@ -136,23 +135,41 @@ local function CreateClassNew(cls,clsAll,handlers,members)
     end;
 end
 
----Create a class, passing in parameters to inherit from other classes.
+---Create a class with an optional name followed by base class tables or names.
 ---
 ---@vararg string|table
 ---@return table @class
 function class.new(...)
     local args = {...};
-    if Debug then
-        local len = 0;
-        while nil ~= args[len + 1] do
-            len = len + 1;
+    -- Validate before registering the class name or changing an external metatable.
+    local name = type(args[1]) == "string" and args[1] or nil;
+    local first = name and 2 or 1;
+    local count = select("#", ...);
+    local seen = Debug and {};
+    for i = first,count do
+        local base = args[i];
+        if type(base) == "string" then
+            base = ResolveBase(base);
+            if not base then
+                error((i18n "Base class not found. - %s"):format(args[i]));
+            end
+            args[i] = base;
         end
-        if select("#", ...) ~= len then
+        if base == nil then
             error(i18n "You cannot inherit a nil value.");
+        elseif type(base) ~= "table" then
+            error(i18n "Unavailable base class type.");
+        elseif Debug then
+            if FinalClasses[base] then
+                error(i18n "You cannot inherit a final class.");
+            elseif seen[base] then
+                error(i18n "It is not possible to inherit from the same class repeatedly.");
+            end
+            seen[base] = true;
         end
     end
 
-    local cls,metas,name = CheckClass(args);
+    local cls,metas = CheckClass(name);
     if rawget(metas,__internal__) then
         MakeInternalObjectMeta(cls,metas);
     else
@@ -169,12 +186,14 @@ function class.new(...)
     local clsMeta = {};
     setmetatable(cls,clsMeta);
 
-    ClassInherite(cls,args,bases,handlers,members,ClassesMetas[cls],name);
+    for i = first,count do
+        PushBase(cls,bases,args[i],handlers,members,ClassesMetas[cls]);
+    end
 
     AttachClassFunctions(
         cls,
-        CreateClassIs(cls,bases),
-        CreateClassNew(cls,all,handlers,members),
+        CreateClassIs(cls),
+        CreateClassNew(cls,all,handlers,members,count == first),
         CreateClassDelete(cls)
     );
 

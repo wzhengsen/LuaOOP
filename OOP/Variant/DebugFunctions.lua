@@ -34,8 +34,6 @@ local i18n = require("OOP.i18n");
 
 local BaseFunctions = require("OOP.BaseFunctions");
 local FunctionWrapper = BaseFunctions.FunctionWrapper;
-local Update2Children = BaseFunctions.Update2Children;
-local Update2ChildrenWithKey = BaseFunctions.Update2ChildrenWithKey;
 local CheckPermission = BaseFunctions.CheckPermission;
 
 local E_Handlers = require("OOP.Event").handlers;
@@ -45,6 +43,7 @@ local Router = R.Router;
 local BitsMap = R.BitsMap;
 local Permission = R.Permission;
 local Begin = R.Begin;
+local DefineMember = R.DefineMember;
 
 local new = Config.new;
 local delete = Config.delete;
@@ -77,7 +76,7 @@ local Functions = require("OOP.Variant.ReleaseFunctions");
 local R_GetSingleton = Functions.GetSingleton;
 local R_DestroySingleton = Functions.DestroySingleton;
 local R_RetrofiteMetaMethod = Functions.RetrofiteMetaMethod;
-local R_ClassInherite = Functions.ClassInherite;
+local Inherit = Functions.Inherit;
 local R_PushBase = Functions.PushBase;
 local R_CreateClassObject = Functions.CreateClassObject;
 local R_CreateClassTables = Functions.CreateClassTables;
@@ -85,13 +84,12 @@ local FinalClassesMembers = Functions.FinalClassesMembers;
 local VirtualClassesMembers = Functions.VirtualClassesMembers;
 local VirtualClassesPermissons = Functions.VirtualClassesPermissons;
 local NamedClasses = Functions.NamedClasses;
-local AllClasses = Functions.AllClasses;
-local AllEnumerations = Functions.AllEnumerations;
-local FinalClasses = Functions.FinalClasses;
 local ClassesReadable = Functions.ClassesReadable;
 local ClassesWritable = Functions.ClassesWritable;
 local ClassesHandlers = Functions.ClassesHandlers;
-local ClassesBases = Functions.ClassesBases;
+local ClassesChildren = Functions.ClassesChildren;
+local ClassesInherited = Functions.ClassesInherited;
+local ClassesDestructors = Functions.ClassesDestructors;
 local ClassesMembers = Functions.ClassesMembers;
 local ClassesMetas = Functions.ClassesMetas;
 local ClassesBanNew = Functions.ClassesBanNew;
@@ -101,14 +99,12 @@ local ClassesDelete = Functions.ClassesDelete;
 local ObjectsAll = Functions.ObjectsAll;
 local ObjectsCls = Functions.ObjectsCls;
 local ClassesStatic = Functions.ClassesStatic;
-local ClassesChildrenByName = Functions.ClassesChildrenByName;
 
 local ClassesAll = Functions.ClassesAll;
 local ClassesPermissions = Functions.ClassesPermissions;
 local ClassesFriends = Functions.ClassesFriends;
 local ClassesAllFunctions = Functions.ClassesAllFunctions;
-local ClassesAllMetaFunctions = Functions.ClassesAllMetaFunctions;
-local WeakTables = Functions.WeakTables;
+local WeakTable = Functions.WeakTable;
 local AccessStack = Functions.AccessStack;
 local DeathMark = Functions.DeathMark;
 
@@ -121,59 +117,6 @@ local p_static = Permission.static;
 
 local class = require("OOP.BaseClass");
 local c_delete = class.delete;
-
----Cascade to get the value of the corresponding key of a class and its base class
----(ignoring metamethods).
----
----@param cls table
----@param key any
----@param called table
----@param byObject? boolean
----@return any
----
-local function CascadeGet(cls,key,called,byObject)
-    if called[cls] then
-        return nil;
-    end
-    called[cls] = true;
-    local ret = rawget(cls,key);
-    if nil ~= ret then
-        return ret;
-    end
-    local all = ClassesAll[cls];
-    if nil ~= all then
-        ret = all[key];
-        if nil ~= ret then
-            return ret;
-        end
-        if not byObject then
-            ret = ClassesStatic[cls];
-            if ret then
-                ret = ret[key];
-                if nil ~= ret then
-                    return ret[1];
-                end
-            end
-        end
-        local bases = ClassesBases[cls];
-        if bases then
-            for _,base in ipairs(bases) do
-                ret = CascadeGet(base,key,called,byObject);
-                if nil ~= ret then
-                    return ret;
-                end
-            end
-        end
-    else
-        ret = ClassesStatic[cls];
-        if ret then
-            ret = ret[key];
-            if nil ~= ret then
-                return ret[1];
-            end
-        end
-    end
-end
 
 local HandlersControlObj = nil;
 local HandlersControl = setmetatable({},{
@@ -259,14 +202,7 @@ local function GetAndCheck(cls,sender,key)
     if nil ~= ret then
         return ret;
     end
-    -- Check bases.
-    for _, base in ipairs(ClassesBases[cls]) do
-        ret = CascadeGet(base, key, {}, true);
-        if nil ~= ret then
-            return ret;
-        end
-    end
-    return nil;
+    return ClassesInherited[cls][key];
 end
 
 local function SetAndCheck(cls,sender,key,value)
@@ -338,7 +274,7 @@ local function RetrofitExternalObjectMeta(cls,metas,forceRetrofit)
         R_RetrofiteMetaMethod(cls,metas,name,forceRetrofit)
     end
 
-    local index = rawget(metas,"__index");
+    local index = Functions.SaveExternalIndex(metas);
     local newIndex = rawget(metas,"__newindex");
     local indexFunc = "function" == type(index);
     local newIndexFunc =  "function" == type(newIndex);
@@ -408,7 +344,7 @@ local function ClassGet(cls,key)
     end
     -- Check the properties first.
     local property = ClassesReadable[cls][key];
-    if not CheckPermission(cls, (property and "g" or "n") .. key, 3) then
+    if not CheckPermission(cls, (property and property[2] and "g" or "n") .. key, 3) then
         return;
     end
 
@@ -441,12 +377,7 @@ local function ClassGet(cls,key)
     if nil ~= ret then
         return ret;
     end
-    for _, base in ipairs(ClassesBases[cls]) do
-        ret = CascadeGet(base,key,{});
-        if nil ~= ret then
-            return ret;
-        end
-    end
+    return ClassesInherited[cls][key];
 end
 
 local function DestroySingleton(cls, val)
@@ -490,7 +421,6 @@ local function ClassSet(cls,key,value)
         local ban = value == c_delete;
         local keyTable = isCtor and ClassesBanNew or ClassesBanDelete;
         keyTable[cls] = ban;
-        Update2Children(cls,keyTable,ban);
     end
 
     if key == __singleton then
@@ -506,11 +436,11 @@ local function ClassSet(cls,key,value)
         end;
         -- Once register "__singleton" for a class,set permission of "new","delete" method to protected.
         local pms = ClassesPermissions[cls];
-        local pm = pms[nNew];
+        local pm = pms[nNew][2];
         if pm & p_private == 0 then
-            pms[nNew] = p_static + p_protected;
+            pms[nNew] = {cls,p_static | p_protected};
         end
-        pms[nDelete] = p_protected;
+        pms[nDelete] = {cls,p_protected};
         return;
     elseif key == __new then
         if not isFunction then
@@ -518,7 +448,6 @@ local function ClassSet(cls,key,value)
         end
         value = FunctionWrapper(cls,value);
         ClassesNew[cls] = value;
-        Update2Children(cls,ClassesNew,value);
         return;
     elseif key == __delete then
         if not isFunction then
@@ -526,7 +455,6 @@ local function ClassSet(cls,key,value)
         end
         value = FunctionWrapper(cls,value);
         ClassesDelete[cls] = value;
-        Update2Children(cls,ClassesDelete,value);
         return;
     else
         local vPermisson = VirtualClassesPermissons[cls][vKey];
@@ -538,10 +466,9 @@ local function ClassSet(cls,key,value)
                 error((i18n"A different access qualifier is used when you override pure virtual functions. - %s"):format(key));
             end
             VirtualClassesMembers[cls][vKey] = nil;
-            Update2ChildrenWithKey(cls,VirtualClassesMembers,vKey,nil,true);
         else
             local property = ClassesWritable[cls][key];
-            if not CheckPermission(cls, (property and "s" or "n") .. key, 3, true) then
+            if not CheckPermission(cls, (property and property[2] and "s" or "n") .. key, 3, true) then
                 return;
             end
             if property then
@@ -550,7 +477,7 @@ local function ClassSet(cls,key,value)
                     return;
                 end
             else
-                property = ClassesWritable[cls][key];
+                property = ClassesReadable[cls][key];
                 if property and property[2] then
                     if PropertyBehavior ~= 2 then
                         if PropertyBehavior == 0 then
@@ -573,172 +500,90 @@ local function ClassSet(cls,key,value)
         if meta then
             local metas = ClassesMetas[cls];
             metas[meta] = value;
-            Update2ChildrenWithKey(cls,ClassesMetas,meta,value);
-            ClassesPermissions[cls][vKey] = p_public;
+            ClassesPermissions[cls][vKey] = {cls,p_public};
             return;
         end
-        local cs = ClassesStatic[cls];
-        local isStatic = cs[key] ~= nil;
-        if not isStatic then
-            local all = ClassesAll[cls];
-            local exist = all[key];
-            if not exist then
-                local isTable = "table" == vt;
-                if not isFunction and (not isTable or (not AllEnumerations[value] and not AllClasses[value])) then
-                    ClassesMembers[cls][key] = value;
-                    Update2ChildrenWithKey(cls,ClassesMembers,key,value);
-                end
-                ClassesPermissions[cls][vKey] = p_public;
-            end
-            if isFunction then
-                all[key] = value;
-            end
+        local slot = ClassesStatic[cls][key];
+        if slot and not isFunction then
+            slot[1] = value;
         else
-            cs[key][1] = value;
+            DefineMember(cls,key,value,0,slot ~= nil);
+            local pms = ClassesPermissions[cls];
+            local entry = pms[vKey];
+            if not entry or entry[1] ~= cls then
+                pms[vKey] = {cls,slot and (p_public | p_static) or p_public};
+            end
         end
     end
 end
 
-local function MakeClassHandlersTable(cls,handlers,bases)
-    -- Putting the response function in p for override the response function of the base class
-    -- allows you to use the current class to wrap the response function.
-    local p = {};
-    return setmetatable(handlers,{
-        __newindex = function(t,key,value)
-            if not ("string" == type(key)) then
+-- Keep the proxy empty so overrides are always wrapped for the declaring class.
+local function MakeClassHandlersTable(cls,handlers)
+    return setmetatable({},{
+        __newindex = function(_,key,value)
+            if "string" ~= type(key) then
                 error(i18n "The name of handler function must be a string.");
             end
-            if not ("function" == type(value)) then
+            if "function" ~= type(value) then
                 error(i18n "Event handler must be a function.");
             end
-            -- Ensure that event response functions have access to member variables.
-            value = FunctionWrapper(cls,value)
-            rawset(p,key,value);
-            Update2ChildrenWithKey(cls,ClassesHandlers,key,value);
+            handlers[key] = FunctionWrapper(cls,value);
         end,
-        __index = function (_,key)
-            local ret = p[key];
-            if nil ~= ret then
-                return ret;
-            end
-            for _,base in ipairs(bases) do
-                ret = ClassesHandlers[base];
-                if nil ~= ret then
-                    ret = ret[key];
-                    if nil ~= ret then
-                        return ret;
-                    end
-                end
-            end
-        end,
+        __index = handlers,
         __pairs = function ()
-            return pairs(p);
+            return pairs(handlers);
         end
     });
 end
 
 local function CreateClassTables(cls)
-    local all,bases,handlers,members,r,w = R_CreateClassTables(cls);
-
-    MakeClassHandlersTable(cls,handlers);
-    all = {}
+    local _,bases,handlers,members = R_CreateClassTables(cls);
+    ClassesHandlers[cls] = MakeClassHandlersTable(cls,handlers);
+    local all = {};
     ClassesAll[cls] = all;
+    ClassesChildren[cls] = setmetatable({},WeakTable);
     ClassesPermissions[cls] = {};
-    ClassesAllFunctions[cls] = setmetatable({},WeakTables);
-    ClassesAllMetaFunctions[cls] = setmetatable({},WeakTables);
+    ClassesAllFunctions[cls] = setmetatable({},WeakTable);
     FinalClassesMembers[cls] = {};
     VirtualClassesMembers[cls] = {};
     VirtualClassesPermissons[cls] = {};
 
-    return all,bases,handlers,members,r,w;
+    return all,bases,handlers,members;
 end
 
 local function PushBase(cls,bases,base,handlers,members,meta)
     R_PushBase(cls,bases,base,handlers,members,meta);
-    local fm = FinalClassesMembers[cls];
-    local vm = VirtualClassesMembers[cls];
-    local vp = VirtualClassesPermissons[cls];
     local pms = ClassesPermissions[base];
-    if ClassesBanNew[base] then
+    if not pms then
+        return;
+    end
+
+    -- A closure defined in any descendant may access protected members.
+    ClassesChildren[base][cls] = true;
+    for ancestor in pairs(Functions.ClassesBases[base]) do
+        local children = ClassesChildren[ancestor];
+        if children then
+            children[cls] = true;
+        end
+    end
+
+    local ctorPermission = pms[nCtor];
+    if ClassesBanNew[base] or (ctorPermission and ctorPermission[2] & p_private ~= 0) then
         ClassesBanNew[cls] = true;
-    elseif pms then
-        local pm = pms[nCtor];
-        if pm and (pm & p_private) ~= 0 then
-            ClassesBanNew[cls] = true;
-        end
     end
-
-    if ClassesBanDelete[base] then
+    local dtorPermission = pms[nDtor];
+    if ClassesBanDelete[base] or (dtorPermission and dtorPermission[2] & p_private ~= 0) then
         ClassesBanDelete[cls] = true;
-    elseif pms then
-        local pm = pms[nDtor];
-        if pm and (pm & p_private) ~= 0 then
-            ClassesBanDelete[cls] = true;
-        end
-    end
-    local fcm = FinalClassesMembers[base];
-    if fcm then
-        for k,_ in pairs(fcm) do
-            fm[k] = true;
-        end
     end
 
-    local fri = ClassesFriends[base];
-    if fri then
-        local cls_fri = ClassesFriends[cls];
-        if nil == cls_fri then
-            cls_fri = {};
-            ClassesFriends[cls] = cls_fri;
-        end
-        for friend,_ in pairs(fri) do
-            cls_fri[friend] = true;
-        end
+    Inherit(ClassesPermissions[cls],pms);
+    Inherit(FinalClassesMembers[cls],FinalClassesMembers[base]);
+    Inherit(VirtualClassesMembers[cls],VirtualClassesMembers[base]);
+    Inherit(VirtualClassesPermissons[cls],VirtualClassesPermissons[base]);
+    if ClassesFriends[base] then
+        ClassesFriends[cls] = ClassesFriends[cls] or {};
+        Inherit(ClassesFriends[cls],ClassesFriends[base]);
     end
-
-    local vcm = VirtualClassesMembers[base];
-    if vcm then
-        for k,v in pairs(vcm) do
-            vm[k] = v;
-        end
-    end
-
-    local vcp = VirtualClassesPermissons[base];
-    if vcp then
-        for k,v in pairs(vcp) do
-            if nil == vp[k] then
-                vp[k] = v;
-            end
-        end
-    end
-end
-
-local function ClassInherite(cls,args,bases,handlers,members,meta,name)
-    if FinalClasses[name] and ClassesChildrenByName[name] then
-        error(i18n"You cannot inherit a final class.");
-    end
-    for idx, base in ipairs(args) do
-        local baseType = type(base);
-        if baseType ~= "table" and baseType ~= "string" then
-            error(i18n "Unavailable base class type.");
-        end
-        if FinalClasses[base] then
-            error(i18n "You cannot inherit a final class.");
-        end
-        for i,b in ipairs(args) do
-            if idx ~= i then
-                if type(b) == "string" then
-                    local namedCls = NamedClasses[b];
-                    if namedCls then
-                        b = namedCls;
-                    end
-                end
-                if b == base then
-                    error(i18n"It is not possible to inherit from the same class repeatedly.");
-                end
-            end
-        end
-    end
-    R_ClassInherite(cls,args,bases,handlers,members,meta,name,PushBase);
 end
 
 local function CreateClassObject(...)
@@ -753,55 +598,29 @@ local function CreateClassObject(...)
     return obj,all;
 end
 
---[[
-    Cascade calls to dtor.
-    @param self     The object that will be destructured.
-    @param cls      The class to be looked up.
-    @param called   Records which base classes have been called,See below:
-                 X
-                 |
-                 A
-                / \
-               B   C
-                \ /
-                 D
-    When you destruct the D object,
-    to avoid repeated calls to the destructors of X and A that have been inherited multiple times,
-    record the classes that have been called in "called".
-]]
-local function CascadeDelete(obj,cls,called)
-    if called[cls] then
-        return;
-    end
-
-    local pm = ClassesPermissions[cls][nDtor];
-    if pm then
+local function CallDestructor(obj,cls,del,permission)
+    if permission and permission[2] & p_private ~= 0 then
         local aCls = AccessStack[#AccessStack];
-        local _friends = ClassesFriends[cls];
-        if (not _friends or (not _friends[aCls] and not _friends[NamedClasses[cls]])) and
-        ((pm & p_public) == 0) and (aCls ~= cls) and ((pm & p_private) ~= 0)then
+        local friends = ClassesFriends[cls];
+        if aCls ~= cls and (not friends or (not friends[aCls] and not friends[NamedClasses[aCls]])) then
             error((i18n"Attempt to access private members outside the permission. - %s"):format(dtor));
         end
     end
+    del(obj);
+end
 
-    -- Since the meta method is not triggered here,
-    -- it is necessary to determine the permission in advance.
+local function CascadeDelete(obj,cls)
     local del = ClassesAll[cls][dtor];
     if del then
-        del(obj);
+        CallDestructor(obj,cls,del,ClassesPermissions[cls][nDtor]);
     end
-    called[cls] = true;
-
-    local bases = ClassesBases[cls];
-    if bases then
-        for _,base in ipairs(bases) do
-            CascadeDelete(obj,base,called);
-        end
+    for _,entry in ipairs(ClassesDestructors[cls]) do
+        CallDestructor(obj,entry[1],entry[2],entry[3]);
     end
 end
 
 local function CallDel(self)
-    CascadeDelete(self,self[is](),{});
+    CascadeDelete(self,self[is]());
     DeathMark[self] = true;
     ObjectsAll[self] = nil;
 end
@@ -811,7 +630,7 @@ local function CreateClassDelete(cls)
         if ClassesBanDelete[cls] then
             error(i18n"The class/base classes destructor is not accessible.");
         end
-        CascadeDelete(self,cls,{});
+        CascadeDelete(self,cls);
         local d = ClassesDelete[cls];
         if d then
             d(self);
@@ -828,21 +647,19 @@ local function AttachClassFunctions(cls,_is,_new,_delete)
     local static = ClassesStatic[cls];
     local pms = ClassesPermissions[cls];
     all[is] = _is;
-    pms[is] = p_public;
+    pms["n" .. is] = {cls,p_public};
     -- In debug mode,the "new" method is public and static.
     static[new] = {FunctionWrapper(cls,_new)};
-    -- Use + instead of | to try to keep lua 5.3 or lower compatible.
-    pms[nNew] = p_public + p_static;
+    pms[nNew] = {cls,p_public | p_static};
 
     all[delete] = FunctionWrapper(cls,_delete);
-    pms[nDelete] = p_public;
+    pms[nDelete] = {cls,p_public};
 end
 
 Functions.RetrofitExternalObjectMeta = RetrofitExternalObjectMeta;
 Functions.MakeInternalObjectMeta = MakeInternalObjectMeta;
 Functions.PushBase = PushBase;
 Functions.CreateClassTables = CreateClassTables;
-Functions.ClassInherite = ClassInherite;
 Functions.CreateClassObject = CreateClassObject;
 Functions.ClassSet = ClassSet;
 Functions.ClassGet = ClassGet;

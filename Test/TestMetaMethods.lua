@@ -45,3 +45,29 @@ local ok = pcall(function ()
     p4();
 end);
 assert(not ok);
+
+-- Inherited metamethods keep their original implementation and access level.
+local Base = class();
+function Base.private:__call()
+    return "private";
+end
+function Base:Call()
+    return self();
+end
+
+local Derived = class(Base);
+function Base.public:__call()
+    return "public";
+end
+
+local derived = Derived.new();
+assert(Base.new()() == "public");
+assert(derived:Call() == "private");
+local success,result = pcall(function ()
+    return derived();
+end);
+if require("OOP.Config").Debug then
+    assert(not success);
+else
+    assert(success and result == "private");
+end

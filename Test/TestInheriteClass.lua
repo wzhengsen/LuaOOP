@@ -1,3 +1,5 @@
+local Debug = require("OOP.Config").Debug;
+
 -- Multiple Inheritance.
 local Point = require("Test.TestSingleClass").Point;
 local Point3D = class(Point);
@@ -89,8 +91,18 @@ assert(r == rgbT.r and g == rgbT.g and b == rgbT.b);
 vertex:delete();
 
 
--- Using name inheritance.
+-- Resolution is immediate. A failed lookup must not reserve the new name.
+assert(not pcall(class,"Color4","UnknownBase"));
 local Color4 = class("Color4","Color");
+assert(Color4.is(Color));
+local Mixed = class(Point,"Color");
+assert(Mixed.is(Point) and Mixed.is(Color));
+if Debug then
+    assert(not pcall(class,Color,"Color"));
+    class.final("FinalBase");
+    assert(not pcall(class,"FromFinal","FinalBase"));
+end
+
 Color4.a = 0;
 
 function Color4:ctor(r,g,b,a)
@@ -111,35 +123,164 @@ assert(255 == c4.r);
 assert(0 == c4.g);
 assert(127 == c4.b);
 
--- Pre-inheritance.
-local After = nil;
-local Before = class("Before","After");
-Before.dataBefore = nil;
+-- Registry metatables take precedence over the LuaOOP name mapping.
+local registry = debug.getregistry();
+local saved = registry.Color;
+local external = {r = false, __index = {GetRGB = function() return "external"; end}};
+registry.Color = external;
+local FromRegistry = class("FromRegistry","Color");
+registry.Color = nil;
+local FromMapping = class("FromMapping","Color");
+registry.Color = saved;
+assert(FromRegistry.is(external) and not FromRegistry.is(Color));
+assert(FromRegistry.new().r == false);
+external.__index.GetRGB = nil;
+assert(FromRegistry.new():GetRGB() == "external");
+assert(FromMapping.is(Color) and FromMapping.new(42,1,2):GetRGB() == 42);
 
-local before = Before.new("123");
-assert(before.dataBefore == nil);
-assert(not (pcall(function ()
-    before:GetSelfData();
-end)));
-
-
-function Before:ctor(data)
-    if data then
-        After.ctor(self,data.."_after");
-        self.dataBefore = data.."_before";
-    end
+-- In a diamond, methods and properties inherited by the first base
+-- take precedence over overrides in the second base.
+local Root = class();
+Root.private.flag = false;
+Root.static.enabled = false;
+function Root:GetFlag()
+    return self.flag;
 end
 
-After = class("After");
-function After:ctor(data)
-    assert(data:sub(-6) == "_after");
-    self.dataAfter = data;
+function Root.get:Flag()
+    return self.flag;
+end
+function Root.set:Flag(value)
+    self.flag = value;
 end
 
-function After:GetSelfData()
-    return self.dataAfter;
+function Root.static.get:Enabled()
+    return self.enabled;
+end
+function Root.static.set:Enabled(value)
+    self.enabled = value;
 end
 
-before = Before.new("123");
-assert(before.dataBefore == "123_before");
-assert(before:GetSelfData() == "123_after");
+local constructed,destructed = 0,0;
+function Root:ctor()
+    constructed = constructed + 1;
+end
+function Root:dtor()
+    destructed = destructed + 1;
+end
+
+local Left = class(Root);
+function Left:ReadPrivate()
+    return self.flag;
+end
+local Right = class(Root);
+function Right:GetFlag()
+    return "right";
+end
+function Right.get:Flag()
+    return "right";
+end
+function Right.set:Flag(value)
+    self.right = value;
+end
+
+local Diamond = class(Left,Right);
+local obj = Diamond.new();
+-- Multiple inheritance requires explicit constructor calls.
+assert(constructed == 0);
+assert(obj:GetFlag() == false and obj.Flag == false);
+obj.Flag = true;
+assert(Diamond.GetFlag(obj) == true and obj.Flag == true and obj.right == nil);
+assert(Diamond.get.Flag(obj) == true);
+Diamond.set.Flag(obj,false);
+assert(obj.Flag == false);
+local canRead = pcall(obj.ReadPrivate,obj);
+assert(canRead == not Debug);
+
+assert(Diamond.enabled == false and Diamond.Enabled == false);
+assert(obj.enabled == nil and obj.Enabled == nil);
+Diamond.Enabled = true;
+assert(Diamond.enabled == true and Diamond.Enabled == true);
+obj:delete();
+-- The common base is destructed once.
+assert(destructed == 1);
+
+local right = Right.new();
+assert(constructed == 1);
+right.Flag = 42;
+assert(right:GetFlag() == "right" and right.Flag == "right" and right.right == 42);
+
+-- Existing subclasses keep their definitions even when inherited again.
+local Original = class();
+Original.value = 1;
+function Original:Read()
+    return self.value;
+end
+function Original.get:Value()
+    return self:Read();
+end
+function Original.set:Value(value)
+    self.value = value;
+end
+local Snapshot = class(Original);
+Original.value = 2;
+Original.extra = true;
+function Original:Read()
+    return -1;
+end
+function Original.get:Value()
+    return -2;
+end
+function Original.set:Value(value)
+    self.value = -3;
+end
+function Original:LateMethod()
+end
+function Original.get:LateProperty()
+    return true;
+end
+
+local Grandchild = class(Snapshot);
+local old = Grandchild.new();
+assert(Grandchild.value == 1 and old:Read() == 1 and old.Value == 1);
+old.Value = 42;
+assert(old.value == 42 and Grandchild.Read(old) == 42);
+assert(old.extra == nil and old.LateMethod == nil and old.LateProperty == nil);
+assert(Grandchild.LateMethod == nil and Grandchild.extra == nil);
+local current = class(Original).new();
+assert(current.value == 2 and current:Read() == -1 and current.Value == -2);
+current.Value = 42;
+assert(current.value == -3 and current.extra and current.LateProperty);
+
+-- The winning definition and its access permissions must come from the same base.
+local Other = class();
+Other.private.static.Read = 17;
+Other.value = 100;
+local Combined = class(Snapshot,Other);
+assert(Combined.value == 1 and Combined.new():Read() == 1);
+assert(Combined.Read == Snapshot.Read);
+
+local Empty = class();
+Empty.hidden = nil;
+local Secret = class();
+Secret.private.hidden = 19;
+local Public = class();
+function Public.get:hidden()
+    return 2;
+end
+local MixedAccess = class(Empty,Secret,Public);
+local ok,value = pcall(function()
+    return MixedAccess.new().hidden;
+end);
+assert(ok == not Debug);
+if ok then
+    assert(value == 19);
+end
+
+local Shared = class();
+Shared.static.Count = 4;
+function Shared.get:Count()
+    return Shared.Count + 1;
+end
+local Derived = class(Shared);
+assert(Derived.Count == 4 and Derived.new().Count == 5);

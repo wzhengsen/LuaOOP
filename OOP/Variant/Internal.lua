@@ -77,7 +77,6 @@ local Permission = {
 
 return {
     NamedClasses = {},
-    ClassesChildrenByName = {},
     DeathMark = setmetatable({},WeakTable),
     AllClasses = setmetatable({},WeakTable),
     AllStructs = setmetatable({},WeakTable),
@@ -85,9 +84,11 @@ return {
     ClassesReadable = setmetatable({},WeakTable),
     ClassesWritable = setmetatable({},WeakTable),
     ClassesHandlers = setmetatable({},WeakTable),
+    -- Classes store the set of all ancestors. Structs use a list of direct bases.
     ClassesBases = setmetatable({},WeakTable),
-    -- Record which classes inherit from this class.
-    ClassesChildren = setmetatable({},WeakTable),
+    ClassesInherited = setmetatable({},WeakTable),
+    ClassesDestructors = setmetatable({},WeakTable),
+    ClassesChildren = Debug and setmetatable({},WeakTable) or nil,
     ClassesMembers = setmetatable({},WeakTable),
     ClassesMetas = setmetatable({},WeakTable),
     -- In order to keep __new/__delete/__singleton from being freely available and used externally,
@@ -99,6 +100,7 @@ return {
     ObjectsAll = setmetatable({},WeakTable),
     ObjectsCls = setmetatable({},WeakTable),
     ClassesStatic = setmetatable({},WeakTable),
+    -- Each entry keeps the declaring class and its permission bits together.
     ClassesPermissions = Debug and setmetatable({},WeakTable) or nil,
     FinalClasses = Debug and setmetatable({},WeakTable) or nil,
     ClassesAll = Debug and setmetatable({},WeakTable) or nil,
@@ -111,7 +113,6 @@ return {
     ClassesBanNew = Debug and setmetatable({},WeakTable) or nil,
     ClassesBanDelete = Debug and setmetatable({},WeakTable) or nil,
     ClassesAllFunctions = Debug and setmetatable({},WeakTable) or nil,
-    ClassesAllMetaFunctions = Debug and setmetatable({}, WeakTable) or nil,
     ClassesFunctionDefined = Debug and setmetatable({}, WeakTable) or nil,
     AccessStack = Debug and {} or nil,
     ConstStack = Debug and {} or nil,
